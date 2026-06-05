@@ -1,0 +1,29 @@
+[Unit]
+Description=Nuclei GUI – subfinder / httpx / nuclei frontend
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=debian
+Group=debian
+WorkingDirectory=/opt/nuclei-gui/backend
+
+# Binary + flags
+ExecStart=/opt/nuclei-gui/backend/nuclei-gui serve --http=0.0.0.0:8090
+
+# Give tools (nuclei, subfinder, httpx) full PATH
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/home/debian/go/bin"
+Environment="HOME=/home/debian"
+
+# Restart automatically on crash; wait 5s between attempts
+Restart=on-failure
+RestartSec=5
+
+# Log to journald (tail with: journalctl -u nuclei-gui -f)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nuclei-gui
+
+[Install]
+WantedBy=multi-user.target

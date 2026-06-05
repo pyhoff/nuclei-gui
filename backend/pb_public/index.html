@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nuclei GUI</title>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  body { background:#0f172a; color:#e2e8f0; font-family:sans-serif; margin:0; }
+  .card { background:#1e293b; border-radius:8px; padding:1rem; margin-bottom:1rem; }
+  .btn { padding:6px 14px; border-radius:6px; border:none; cursor:pointer; font-size:14px; }
+  .btn-primary { background:#6366f1; color:#fff; }
+  .btn-danger  { background:#ef4444; color:#fff; }
+  .btn-success { background:#22c55e; color:#000; }
+  .input { background:#0f172a; border:1px solid #334155; color:#e2e8f0; padding:6px 10px; border-radius:6px; font-size:14px; width:100%; box-sizing:border-box; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:12px; font-size:12px; font-weight:500; }
+  .badge-critical { background:#7f1d1d; color:#fca5a5; }
+  .badge-high     { background:#7c2d12; color:#fdba74; }
+  .badge-medium   { background:#713f12; color:#fde68a; }
+  .badge-low      { background:#14532d; color:#86efac; }
+  .badge-info     { background:#1e3a5f; color:#93c5fd; }
+  .badge-running  { background:#1e3a5f; color:#93c5fd; }
+  .badge-done     { background:#14532d; color:#86efac; }
+  .badge-subfinder{ background:#4a1d96; color:#c4b5fd; }
+  .badge-nuclei   { background:#7c2d12; color:#fdba74; }
+  .badge-full     { background:#1e3a5f; color:#93c5fd; }
+  .nav { display:flex; gap:8px; margin-bottom:1.5rem; flex-wrap:wrap; }
+  .nav-btn { padding:8px 16px; border-radius:6px; border:none; cursor:pointer; font-size:14px; background:#1e293b; color:#94a3b8; }
+  .nav-btn.active { background:#6366f1; color:#fff; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; padding:8px; border-bottom:1px solid #334155; color:#64748b; }
+  td { padding:8px; border-bottom:1px solid #1e293b; }
+  tr:hover td { background:#263348; }
+  .log { background:#0f172a; border-radius:6px; padding:1rem; font-family:monospace; font-size:12px; max-height:300px; overflow-y:auto; color:#86efac; }
+  .empty { color:#64748b; text-align:center; padding:2rem; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect } = React;
+const API = '';
+
+function exportCSV(filename, headers, rows) {
+  const escape = v => {
+    const s = (v == null ? '' : String(v)).replace(/"/g, '""');
+    return /[",\n\r]/.test(s) ? `"${s}"` : s;
+  };
+  const lines = [headers.map(escape).join(',')];
+  rows.forEach(r => lines.push(r.map(escape).join(',')));
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function Badge({ value }) {
+  const v = (value||'info').toLowerCase();
+  return <span className={`badge badge-${v}`}>{v}</span>;
+}
+
+function Dashboard({ setPage }) {
+  const [stats, setStats] = useState({ scans:0, findings:0, targets:0, subdomains:0 });
+
+  useEffect(() => {
+    function load() {
+      Promise.all([
+        fetch(`${API}/api/collections/scans/records?page=1&perPage=1`).then(r=>r.json()).catch(()=>({})),
+        fetch(`${API}/api/collections/findings/records?page=1&perPage=1`).then(r=>r.json()).catch(()=>({})),
+        fetch(`${API}/api/collections/targets/records?page=1&perPage=1`).then(r=>r.json()).catch(()=>({})),
+        fetch(`${API}/api/collections/subdomains/records?page=1&perPage=1`).then(r=>r.json()).catch(()=>({})),
+      ]).then(([scans,findings,targets,subs]) => {
+        setStats({
+          scans: scans.totalItems||0,
+          findings: findings.totalItems||0,
+          targets: targets.totalItems||0,
+          subdomains: subs.totalItems||0
+        });
+      });
+    }
+    load();
+  }, []);
+
+  const cards = [
+    { label:'Total Scans',  value:stats.scans,      page:'scans',      color:'#6366f1' },
+    { label:'Findings',     value:stats.findings,   page:'findings',   color:'#ef4444' },
+    { label:'Targets',      value:stats.targets,    page:'targets',    color:'#22c55e' },
+    { label:'Subdomains',   value:stats.subdomains, page:'subdomains', color:'#f59e0b' },
+  ];
+
+  return (
+    <div>
+      <h2 style={{marginBottom:'1rem',color:'#f1f5f9'}}>Dashboard</h2>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:'1rem',marginBottom:'1.5rem'}}>
+        {cards.map(c=>(
+          <div key={c.label} className="card" style={{cursor:'pointer',borderLeft:`3px solid ${c.color}`}} onClick={()=>setPage(c.page)}>
+            <div style={{fontSize:32,fontWeight:700,color:c.color}}>{c.value}</div>
+            <div style={{color:'#64748b',fontSize:13}}>{c.label}</div>
+          </div>
+        ))}
+      </div>
+      <div className="card">
+        <h3 style={{marginTop:0,marginBottom:'1rem',color:'#f1f5f9'}}>Quick Scan</h3>
+        <ScanLauncher/>
+      </div>
+    </div>
+  );
+}
+
+function ScanLauncher() {
+  const [domain, setDomain] = useState('');
+  const [scanType, setScanType] = useState('subfinder');
+  const [severity, setSeverity] = useState('critical,high,medium,low,info');
+  const [log, setLog] = useState([]);
+  const [running, setRunning] = useState(false);
+
+  function addLog(msg) {
+    setLog(l => [...l, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+  }
+
+  async function run() {
+    if (!domain) return;
+    setRunning(true);
+    setLog([]);
+    addLog(`Starting ${scanType} scan on ${domain}...`);
+    try {
+      const endpoint = scanType === 'full' ? '/api/scan/full' :
+                       scanType === 'nuclei' ? '/api/scan/nuclei' : '/api/scan/subfinder';
+      const body = scanType === 'nuclei'
+        ? { targets:[domain], severity:severity.split(',') }
+        : { domain, severity:severity.split(',') };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+
+      if (data.error) {
+        addLog(`ERROR: ${data.error}`);
+      } else if (data.status === 'scan started') {
+        addLog(`Full scan started in background. Check Scans tab for results.`);
+      } else {
+        addLog(`Scan complete. Found ${data.count} result(s).`);
+        (data.results||[]).slice(0,20).forEach(r => addLog(`→ ${r}`));
+        (data.findings||[]).slice(0,20).forEach(f => addLog(`→ [${f.info?.severity||'?'}] ${f.info?.name||'?'} @ ${f['matched-at']||'?'}`));
+      }
+    } catch(err) {
+      addLog(`ERROR: ${err.message}`);
+    }
+    setRunning(false);
+  }
+
+  return (
+    <div>
+      <div style={{display:'flex',gap:'8px',marginBottom:'8px',flexWrap:'wrap'}}>
+        <input className="input" style={{flex:1,minWidth:200}} placeholder="domain.com"
+          value={domain} onChange={e=>setDomain(e.target.value)}
+          onKeyDown={e=>e.key==='Enter'&&run()}/>
+        <select className="input" style={{width:140}} value={scanType} onChange={e=>setScanType(e.target.value)}>
+          <option value="subfinder">Subfinder</option>
+          <option value="nuclei">Nuclei</option>
+          <option value="full">Full Scan</option>
+        </select>
+        {scanType !== 'subfinder' && (
+          <input className="input" style={{width:220}} placeholder="severity: critical,high,medium"
+            value={severity} onChange={e=>setSeverity(e.target.value)}/>
+        )}
+        <button className="btn btn-primary" onClick={run} disabled={running}>
+          {running ? 'Running...' : '▶ Run'}
+        </button>
+      </div>
+      {log.length > 0 && (
+        <div className="log">{log.map((l,i)=><div key={i}>{l}</div>)}</div>
+      )}
+    </div>
+  );
+}
+
+function Scans() {
+  const [scans, setScans] = useState([]);
+
+  function load() {
+    fetch(`${API}/api/collections/scans/records?perPage=50`)
+      .then(r=>r.json())
+      .then(d=>setScans(d.items||[]))
+      .catch(()=>{});
+  }
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, []);
+
+  return (
+    <div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem'}}>
+        <h2 style={{color:'#f1f5f9',margin:0}}>Scans</h2>
+        <button className="btn btn-primary" onClick={load}>↻ Refresh</button>
+      </div>
+      <div className="card">
+        <table>
+          <thead><tr><th>Target</th><th>Type</th><th>Status</th><th>Count</th><th>Started</th><th>Duration</th></tr></thead>
+          <tbody>
+            {scans.map(s => {
+              const dur = s.finished_at && s.started_at
+                ? Math.round((new Date(s.finished_at) - new Date(s.started_at)) / 1000) + 's' : '-';
+              const countLabel = s.scan_type === 'subfinder'
+                ? { color:'#f59e0b', label: `${s.finding_count||0} subdomains` }
+                : { color:'#ef4444', label: `${s.finding_count||0} findings` };
+              return (
+                <tr key={s.id}>
+                  <td style={{fontFamily:'monospace'}}>{s.target}</td>
+                  <td><Badge value={s.scan_type}/></td>
+                  <td><Badge value={s.status}/></td>
+                  <td style={{color:countLabel.color}}>{countLabel.label}</td>
+                  <td style={{color:'#64748b',fontSize:12}}>{s.started_at?.replace('T',' ').slice(0,19)||'-'}</td>
+                  <td style={{color:'#64748b'}}>{dur}</td>
+                </tr>
+              );
+            })}
+            {scans.length === 0 && <tr><td colSpan={6} className="empty">No scans yet</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function Findings() {
+  const [findings, setFindings] = useState([]);
+  const [filter, setFilter] = useState('');
+
+  useEffect(() => {
+    fetch(`${API}/api/collections/findings/records?perPage=200`)
+      .then(r=>r.json())
+      .then(d=>setFindings(d.items||[]))
+      .catch(()=>{});
+  }, []);
+
+  const filtered = findings.filter(f =>
+    !filter || f.severity === filter || f.target?.includes(filter) || f.name?.includes(filter)
+  );
+
+  return (
+    <div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem',flexWrap:'wrap',gap:'8px'}}>
+        <h2 style={{color:'#f1f5f9',margin:0}}>Findings</h2>
+        <div style={{display:'flex',gap:'6px',flexWrap:'wrap',alignItems:'center'}}>
+          {['','critical','high','medium','low','info'].map(s => (
+            <button key={s} className="btn"
+              style={{background:filter===s?'#6366f1':'#1e293b',color:filter===s?'#fff':'#94a3b8'}}
+              onClick={()=>setFilter(s)}>{s||'all'}</button>
+          ))}
+          <button className="btn btn-success" onClick={() =>
+            exportCSV(
+              `findings-${new Date().toISOString().slice(0,10)}.csv`,
+              ['Severity','Name','Target','Matched At','Template ID'],
+              filtered.map(f => [f.severity, f.name, f.target, f.matched_at, f.template_id])
+            )
+          }>&#8595; Export CSV</button>
+        </div>
+      </div>
+      <div className="card">
+        <table>
+          <thead><tr><th>Severity</th><th>Name</th><th>Target</th><th>Matched At</th><th>Template</th></tr></thead>
+          <tbody>
+            {filtered.map(f => (
+              <tr key={f.id}>
+                <td><Badge value={f.severity}/></td>
+                <td>{f.name}</td>
+                <td style={{fontFamily:'monospace',fontSize:12}}>{f.target}</td>
+                <td style={{fontFamily:'monospace',fontSize:12,color:'#64748b'}}>{f.matched_at}</td>
+                <td style={{fontFamily:'monospace',fontSize:12,color:'#64748b'}}>{f.template_id}</td>
+              </tr>
+            ))}
+            {filtered.length === 0 && <tr><td colSpan={5} className="empty">No findings</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function Targets() {
+  const [targets, setTargets] = useState([]);
+  const [domain, setDomain] = useState('');
+  const [notes, setNotes] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [scanLog, setScanLog] = useState('');
+
+  function load() {
+    fetch(`${API}/api/collections/targets/records?perPage=100`)
+      .then(r=>r.json())
+      .then(d=>setTargets(d.items||[]))
+      .catch(()=>{});
+  }
+
+  useEffect(() => { load(); }, []);
+
+  function add() {
+    if (!domain) return;
+    fetch(`${API}/api/collections/targets/records`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain, notes, active: true })
+    }).then(() => { setDomain(''); setNotes(''); load(); }).catch(()=>{});
+  }
+
+  function del(id) {
+    fetch(`${API}/api/collections/targets/records/${id}`, { method: 'DELETE' })
+      .then(() => load()).catch(()=>{});
+  }
+
+  async function scanAll() {
+    if (!targets.length) return;
+    setScanning(true);
+    setScanLog('');
+    try {
+      const res = await fetch(`${API}/api/scan/all-targets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ severity: ['critical','high','medium','low','info'] })
+      });
+      const data = await res.json();
+      if (data.error) {
+        setScanLog(`Error: ${data.error}`);
+      } else {
+        setScanLog(`Full scan started on ${data.count} domain(s): ${(data.domains||[]).join(', ')}. Domains are scanned sequentially — check the Scans tab for progress.`);
+      }
+    } catch(err) {
+      setScanLog(`Error: ${err.message}`);
+    }
+    setScanning(false);
+  }
+
+  return (
+    <div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem'}}>
+        <h2 style={{color:'#f1f5f9',margin:0}}>Targets</h2>
+        <button className="btn btn-primary" onClick={scanAll} disabled={scanning||!targets.length}>
+          {scanning ? 'Starting...' : '▶ Full Scan All'}
+        </button>
+      </div>
+      {scanLog && <div className="log" style={{marginBottom:'1rem'}}>{scanLog}</div>}
+      <div className="card">
+        <div style={{display:'flex',gap:'8px',marginBottom:'1rem',flexWrap:'wrap'}}>
+          <input className="input" placeholder="domain.com" value={domain}
+            onChange={e=>setDomain(e.target.value)}
+            onKeyDown={e=>e.key==='Enter'&&add()} style={{flex:1,minWidth:150}}/>
+          <input className="input" placeholder="notes (optional)" value={notes}
+            onChange={e=>setNotes(e.target.value)} style={{flex:1,minWidth:150}}/>
+          <button className="btn btn-success" onClick={add}>+ Add</button>
+        </div>
+        <table>
+          <thead><tr><th>Domain</th><th>Notes</th><th>Added</th><th></th></tr></thead>
+          <tbody>
+            {targets.map(t => (
+              <tr key={t.id}>
+                <td style={{fontFamily:'monospace'}}>{t.domain}</td>
+                <td style={{color:'#64748b'}}>{t.notes}</td>
+                <td style={{color:'#64748b',fontSize:12}}>{t.created?.slice(0,10)}</td>
+                <td><button className="btn btn-danger" onClick={()=>del(t.id)}>✕</button></td>
+              </tr>
+            ))}
+            {targets.length === 0 && <tr><td colSpan={4} className="empty">No targets yet</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function Subdomains() {
+  const [subs, setSubs] = useState([]);
+  const [search, setSearch] = useState('');
+
+  useEffect(() => {
+    fetch(`${API}/api/collections/subdomains/records?perPage=500`)
+      .then(r=>r.json())
+      .then(d=>setSubs(d.items||[]))
+      .catch(()=>{});
+  }, []);
+
+  const filtered = subs.filter(s =>
+    !search || s.subdomain?.includes(search) || s.domain?.includes(search)
+  );
+
+  return (
+    <div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem'}}>
+        <h2 style={{color:'#f1f5f9',margin:0}}>Subdomains</h2>
+        <button className="btn btn-success" onClick={() =>
+          exportCSV(
+            `subdomains-${new Date().toISOString().slice(0,10)}.csv`,
+            ['Subdomain','Domain','Status Code','Title','Tech'],
+            filtered.map(s => [s.subdomain, s.domain, s.status_code, s.title, s.tech])
+          )
+        }>&#8595; Export CSV</button>
+      </div>
+      <div className="card">
+        <input className="input" placeholder="Search..." value={search}
+          onChange={e=>setSearch(e.target.value)}
+          style={{marginBottom:'1rem',maxWidth:300}}/>
+        <table>
+          <thead><tr><th>Subdomain</th><th>Domain</th><th>Status</th><th>Title</th><th>Tech</th></tr></thead>
+          <tbody>
+            {filtered.map(s => (
+              <tr key={s.id}>
+                <td style={{fontFamily:'monospace'}}>{s.subdomain}</td>
+                <td style={{color:'#64748b'}}>{s.domain}</td>
+                <td>{s.status_code}</td>
+                <td style={{color:'#94a3b8',fontSize:12}}>{s.title}</td>
+                <td style={{color:'#64748b',fontSize:12}}>{s.tech}</td>
+              </tr>
+            ))}
+            {filtered.length === 0 && <tr><td colSpan={5} className="empty">No subdomains yet</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [page, setPage] = useState('dashboard');
+  const pages = ['dashboard','scans','findings','targets','subdomains'];
+  return (
+    <div style={{maxWidth:1200,margin:'0 auto',padding:'1.5rem'}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'1.5rem',flexWrap:'wrap',gap:'1rem'}}>
+        <div style={{display:'flex',alignItems:'center',gap:'12px'}}>
+          <span style={{fontSize:24}}>🔍</span>
+          <span style={{fontSize:20,fontWeight:700,color:'#f1f5f9'}}>Nuclei GUI</span>
+        </div>
+        <nav className="nav">
+          {pages.map(p => (
+            <button key={p} className={`nav-btn${page===p?' active':''}`} onClick={()=>setPage(p)}>
+              {p.charAt(0).toUpperCase()+p.slice(1)}
+            </button>
+          ))}
+        </nav>
+      </div>
+      {page==='dashboard'  && <Dashboard setPage={setPage}/>}
+      {page==='scans'      && <Scans/>}
+      {page==='findings'   && <Findings/>}
+      {page==='targets'    && <Targets/>}
+      {page==='subdomains' && <Subdomains/>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
+
