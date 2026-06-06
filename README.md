@@ -1,20 +1,21 @@
 # Nuclei GUI
 
-A self-hosted web frontend for running [subfinder](https://github.com/projectdiscovery/subfinder), [httpx](https://github.com/projectdiscovery/httpx), and [nuclei](https://github.com/projectdiscovery/nuclei) recon and vulnerability scans — with results stored in a database and exportable to CSV.
+A self-hosted web frontend for running [subfinder](https://github.com/projectdiscovery/subfinder), [httpx](https://github.com/projectdiscovery/httpx), and [nuclei](https://github.com/projectdiscovery/nuclei) recon and vulnerability scans — with results stored per-client in isolated SQLite databases and exportable to CSV.
 
 ---
 
 ## Features
 
+- **Per-client isolation** — each client gets its own SQLite database; scan data never mixes between engagements
+- **Settings tab** — create and delete clients from the UI; no config files or CLI needed
 - **Subfinder scan** — passive subdomain enumeration with automatic httpx enrichment (status code, page title, tech stack)
 - **Nuclei scan** — run nuclei templates against one or more targets with configurable severity filtering
 - **Full scan** — full pipeline: subfinder → httpx → nuclei on every live subdomain discovered
-- **Scan All Targets** — run a full pipeline scan across every saved target domain in one click, processed sequentially
+- **Scan All Targets** — run a full pipeline scan across every saved target for a client in one click, processed sequentially
 - **Findings tab** — browse all nuclei findings filterable by severity (critical / high / medium / low / info)
 - **Subdomains tab** — searchable list of all discovered subdomains with status code, title, and tech stack
 - **CSV export** — export findings or subdomains to CSV from the UI
-- **Persistent storage** — all scan results stored in a PocketBase SQLite database that survives restarts
-- **Dedup** — repeated scans update existing records instead of accumulating duplicates
+- **Dedup** — repeated scans update existing subdomain records instead of accumulating duplicates
 - **Runs as a system service** — systemd unit with auto-restart on failure
 
 ---
@@ -60,6 +61,14 @@ The script will:
 http://<server-ip>:8090
 ```
 
+### 4. First-time setup
+
+On first visit the app shows a **"First-time setup"** screen. Enter a name, email, and password to create the admin account. After that you'll be taken to the login screen — sign in with those credentials.
+
+### 5. Create your first client
+
+Click **⚙ Settings** in the nav bar, type a client name, and click **+ Add Client**. The app will auto-select the new client and take you to the Dashboard.
+
 ---
 
 ## Project Structure
@@ -67,14 +76,18 @@ http://<server-ip>:8090
 ```
 nuclei-gui/
 ├── backend/
-│   ├── main.go              # HTTP API handlers, PocketBase setup
+│   ├── main.go              # HTTP API handlers, PocketBase setup, route registration
+│   ├── clientdb/
+│   │   └── db.go            # Per-client SQLite open/init/CRUD (targets, scans, findings, subdomains)
 │   ├── scanner/
 │   │   ├── nuclei.go        # nuclei wrapper
 │   │   ├── subfinder.go     # subfinder wrapper
-│   │   └── httpx.go         # httpx wrapper (returns structured HttpxResult)
+│   │   └── httpx.go         # httpx wrapper
 │   ├── pb_public/
 │   │   └── index.html       # Single-file React UI (no build step)
-│   ├── pb_data/             # PocketBase SQLite database (auto-created)
+│   ├── pb_data/
+│   │   ├── data.db          # PocketBase DB — stores client registry only
+│   │   └── clients/         # Per-client SQLite files (<client-id>.db)
 │   └── go.mod
 ├── nuclei-gui.service       # systemd unit file
 ├── deploy.sh                # One-command install/redeploy script
@@ -85,35 +98,60 @@ nuclei-gui/
 
 ## API Endpoints
 
+All endpoints except `/api/setup` and `/api/bootstrap` require `Authorization: Bearer <token>`. Admin-only endpoints return `403` for analyst-role users.
+
+### Auth & setup (public)
+
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/ping` | Health check |
-| `POST` | `/api/scan/subfinder` | Run subfinder + httpx enrichment on a domain |
-| `POST` | `/api/scan/nuclei` | Run nuclei on one or more targets |
-| `POST` | `/api/scan/full` | Full pipeline: subfinder → httpx → nuclei |
-| `POST` | `/api/scan/all-targets` | Full pipeline on every saved target |
-| `GET` | `/api/collections/*` | PocketBase REST API (scans, findings, subdomains, targets) |
+| `GET` | `/api/setup` | Returns `{"needs_setup": bool}` — true when no users exist |
+| `POST` | `/api/bootstrap` | Create first admin `{"email","password","name"}` — works once only |
 
-### Example: subfinder scan
+### Client management (admin: create/delete; analysts: read own)
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/clients` | List clients (analysts see only their assigned ones) |
+| `POST` | `/api/clients` | Create a client `{"name": "Acme Corp"}` — admin only |
+| `DELETE` | `/api/clients/:id` | Delete client and its database file — admin only |
+
+### User management (admin only)
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/users` | List all users |
+| `POST` | `/api/users` | Create user `{"email","password","name","role","allowed_clients"}` |
+| `PATCH` | `/api/users/:id` | Update role or allowed_clients |
+| `DELETE` | `/api/users/:id` | Delete user |
+
+### Per-client data
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/clients/:id/targets` | List saved targets |
+| `POST` | `/api/clients/:id/targets` | Add a target `{"domain": "example.com"}` |
+| `DELETE` | `/api/clients/:id/targets/:targetId` | Remove a target |
+| `GET` | `/api/clients/:id/scans` | List scan history |
+| `GET` | `/api/clients/:id/findings` | List nuclei findings (filter by `?scan_id=`) |
+| `GET` | `/api/clients/:id/subdomains` | List subdomains (filter by `?domain=`) |
+
+### Per-client scans
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/api/clients/:id/scan/subfinder` | Run subfinder + httpx on a domain |
+| `POST` | `/api/clients/:id/scan/nuclei` | Run nuclei on one or more targets |
+| `POST` | `/api/clients/:id/scan/full` | Full pipeline: subfinder → httpx → nuclei |
+| `POST` | `/api/clients/:id/scan/all-targets` | Full pipeline on every saved target |
+
+### Example: full scan for a client
 
 ```bash
-curl -s -X POST http://localhost:8090/api/scan/subfinder \
-  -H 'Content-Type: application/json' \
-  -d '{"domain": "example.com"}'
-```
+# Get client ID
+CLIENT_ID=$(curl -s http://localhost:8090/api/clients | jq -r '.[0].id')
 
-### Example: nuclei scan
-
-```bash
-curl -s -X POST http://localhost:8090/api/scan/nuclei \
-  -H 'Content-Type: application/json' \
-  -d '{"targets": ["https://example.com"], "severity": ["critical","high","medium","low","info"]}'
-```
-
-### Example: full scan
-
-```bash
-curl -s -X POST http://localhost:8090/api/scan/full \
+# Run full scan
+curl -s -X POST http://localhost:8090/api/clients/$CLIENT_ID/scan/full \
   -H 'Content-Type: application/json' \
   -d '{"domain": "example.com", "severity": ["critical","high","medium","low","info"]}'
 ```
@@ -134,10 +172,43 @@ Chains all three tools together:
 2. **httpx** filters to live hosts and collects metadata
 3. **nuclei** scans every live host
 
-If subfinder finds no subdomains, the root domain is probed directly. The scan is capped at 60 minutes for the nuclei step to prevent runaway jobs.
+If subfinder finds no subdomains, the root domain is probed directly. The nuclei step is capped at 60 minutes to prevent runaway jobs.
 
 ### Scan All Targets
-Runs a full pipeline scan across every domain saved in the **Targets** tab, one domain at a time. Progress is visible in the **Scans** tab as each domain completes.
+Runs a full pipeline scan across every domain saved in the **Targets** tab for the selected client, one domain at a time. Progress is visible in the **Scans** tab as each domain completes.
+
+---
+
+## Data Storage
+
+PocketBase's `pb_data/data.db` holds only the client registry (name → ID). Each client's scan data lives in its own file:
+
+```
+pb_data/clients/<client-id>.db
+```
+
+| Table | Contents |
+|---|---|
+| `targets` | Saved target domains |
+| `scans` | Scan history with status and result counts |
+| `subdomains` | Discovered subdomains with httpx metadata |
+| `findings` | Nuclei findings with severity, template, and matched URL |
+
+Databases are created automatically when a client is added. Deleting a client from Settings removes its database file immediately.
+
+### Backup
+
+To back up a specific client:
+
+```bash
+cp backend/pb_data/clients/<client-id>.db backup-client-$(date +%Y%m%d).db
+```
+
+To back up everything:
+
+```bash
+tar czf nuclei-backup-$(date +%Y%m%d).tar.gz backend/pb_data/
+```
 
 ---
 
@@ -151,10 +222,7 @@ journalctl -u nuclei-gui -f
 systemctl status nuclei-gui
 
 # Restart
-systemctl restart nuclei-gui
-
-# Stop
-systemctl stop nuclei-gui
+sudo systemctl restart nuclei-gui
 
 # Redeploy after code changes
 bash /opt/nuclei-gui/deploy.sh
@@ -162,36 +230,40 @@ bash /opt/nuclei-gui/deploy.sh
 
 ---
 
-## Data Storage
+## Authentication & RBAC
 
-All data is stored in a PocketBase SQLite database at `backend/pb_data/data.db`.
+The app uses PocketBase's built-in auth. All routes require a valid session token.
 
-> **The database is not included in the repo.** PocketBase creates `backend/pb_data/` and all collections automatically on first run. The deploy script handles this — no manual setup required.
+### Roles
 
-| Collection | Contents |
+| Role | Capabilities |
 |---|---|
-| `targets` | Saved target domains |
-| `scans` | Scan history with status and result counts |
-| `subdomains` | Discovered subdomains with httpx metadata |
-| `findings` | Nuclei findings with severity, template, and matched URL |
+| **Admin** | Full access — manage clients, manage users, run scans, view all data |
+| **Analyst** | Access only to clients explicitly assigned to them; no Settings tab |
 
-The PocketBase admin UI is available at `http://<server-ip>:8090/_/`.
+### First-time setup
 
-Subdomains are **upserted** — running the same scan twice updates existing rows rather than creating duplicates.
+On first visit the app detects no users exist and shows a bootstrap screen to create the initial admin account. This only appears once.
 
-### Backup
+### Managing users (admin only)
 
-To back up all scan data:
+Go to **⚙ Settings → Users**. From there you can:
+- Create users (name, email, password, role)
+- Change a user's role via the inline dropdown
+- Assign client access to analysts — click the "N clients ▾" button to toggle which clients they can see
+- Delete users (you cannot delete your own account)
 
-```bash
-cp backend/pb_data/data.db backup-$(date +%Y%m%d).db
-```
+### Token behaviour
+
+- Tokens are stored in `localStorage` and sent as `Authorization: Bearer <token>` on every request
+- A 401 response anywhere automatically clears the token and returns to the login screen
+- Tokens follow PocketBase's default expiry (7 days)
 
 ---
 
 ## Notes
 
-- **No authentication** is configured by default. Restrict access with a firewall rule or reverse proxy (nginx/caddy with basic auth) before exposing to the internet.
 - Nuclei runs with `-duc` (disable update check) for faster startup.
 - All three tools must be reachable at `/usr/local/bin/`. The deploy script handles this.
-- Tool stderr (errors, warnings) is captured and forwarded to the systemd journal so failures are diagnosable with `journalctl -u nuclei-gui -f`.
+- Tool stderr is captured and forwarded to the systemd journal — diagnose failures with `journalctl -u nuclei-gui -f`.
+- The app runs as a **systemd service** — it is production, not a dev server. There is no separate dev mode.

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,15 +13,20 @@ import (
 	"sync"
 	"time"
 
+	"nuclei-gui/clientdb"
 	"nuclei-gui/scanner"
 
-	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 var app *pocketbase.PocketBase
+
+var (
+	errUnauthorized = errors.New("unauthorized")
+	errForbidden    = errors.New("forbidden")
+	errNotFound     = errors.New("not found")
+)
 
 type ScanRequest struct {
 	Domain    string   `json:"domain"`
@@ -45,14 +52,39 @@ func main() {
 			return e.JSON(http.StatusOK, map[string]string{"status": "ok"})
 		})
 
-		se.Router.POST("/api/scan/subfinder", handleSubfinder)
-		se.Router.POST("/api/scan/nuclei", handleNuclei)
-		se.Router.POST("/api/scan/full", handleFullScan)
-		se.Router.POST("/api/scan/all-targets", handleScanAllTargets)
+		// Public — no auth required
+		se.Router.GET("/api/setup", handleSetup)
+		se.Router.POST("/api/bootstrap", handleBootstrap)
+
+		// Client management (admin only for create/delete; list filtered by role)
+		se.Router.GET("/api/clients", handleListClients)
+		se.Router.POST("/api/clients", handleCreateClient)
+		se.Router.DELETE("/api/clients/{id}", handleDeleteClient)
+
+		// Per-client data (auth + client access check)
+		se.Router.GET("/api/clients/{id}/targets", handleListTargets)
+		se.Router.POST("/api/clients/{id}/targets", handleAddTarget)
+		se.Router.DELETE("/api/clients/{id}/targets/{targetId}", handleDeleteTarget)
+		se.Router.GET("/api/clients/{id}/scans", handleListScans)
+		se.Router.GET("/api/clients/{id}/findings", handleListFindings)
+		se.Router.GET("/api/clients/{id}/subdomains", handleListSubdomains)
+
+		// Per-client scans (auth + client access check)
+		se.Router.POST("/api/clients/{id}/scan/subfinder", handleSubfinder)
+		se.Router.POST("/api/clients/{id}/scan/nuclei", handleNuclei)
+		se.Router.POST("/api/clients/{id}/scan/full", handleFullScan)
+		se.Router.POST("/api/clients/{id}/scan/all-targets", handleScanAllTargets)
+
+		// User management (admin only)
+		se.Router.GET("/api/users", handleListUsers)
+		se.Router.POST("/api/users", handleCreateUser)
+		se.Router.PATCH("/api/users/{userId}", handleUpdateUser)
+		se.Router.DELETE("/api/users/{userId}", handleDeleteUser)
 
 		if err := setupCollections(app); err != nil {
 			log.Printf("collection setup error: %v", err)
 		}
+		ensureUsersSetup()
 
 		log.Println("Nuclei GUI ready")
 		return se.Next()
@@ -64,155 +96,335 @@ func main() {
 	}
 }
 
+// ── Collection setup ──────────────────────────────────────────────────────────
+
 func setupCollections(app *pocketbase.PocketBase) error {
-	collections := []struct {
-		name   string
-		fields []map[string]any
-	}{
-		{
-			name: "targets",
-			fields: []map[string]any{
-				{"name": "domain", "type": "text", "required": true},
-				{"name": "notes", "type": "text"},
-				{"name": "active", "type": "bool"},
-			},
-		},
-		{
-			name: "scans",
-			fields: []map[string]any{
-				{"name": "target", "type": "text", "required": true},
-				{"name": "scan_type", "type": "text"},
-				{"name": "status", "type": "text"},
-				{"name": "started_at", "type": "date"},
-				{"name": "finished_at", "type": "date"},
-				{"name": "finding_count", "type": "number"},
-			},
-		},
-		{
-			name: "findings",
-			fields: []map[string]any{
-				{"name": "scan_id", "type": "text"},
-				{"name": "target", "type": "text"},
-				{"name": "template_id", "type": "text"},
-				{"name": "name", "type": "text"},
-				{"name": "severity", "type": "text"},
-				{"name": "matched_at", "type": "text"},
-				{"name": "raw", "type": "json"},
-			},
-		},
-		{
-			name: "subdomains",
-			fields: []map[string]any{
-				{"name": "scan_id", "type": "text"},
-				{"name": "domain", "type": "text"},
-				{"name": "subdomain", "type": "text"},
-				{"name": "status_code", "type": "text"},
-				{"name": "title", "type": "text"},
-				{"name": "tech", "type": "text"},
-			},
-		},
+	existing, _ := app.FindCollectionByNameOrId("clients")
+	emptyRule := ""
+	if existing != nil {
+		existing.ListRule = &emptyRule
+		existing.ViewRule = &emptyRule
+		existing.CreateRule = &emptyRule
+		existing.UpdateRule = &emptyRule
+		existing.DeleteRule = &emptyRule
+		return app.Save(existing)
 	}
+	col := core.NewBaseCollection("clients")
+	col.ListRule = &emptyRule
+	col.ViewRule = &emptyRule
+	col.CreateRule = &emptyRule
+	col.UpdateRule = &emptyRule
+	col.DeleteRule = &emptyRule
+	col.Fields.Add(&core.TextField{Name: "name", Required: true})
+	return app.Save(col)
+}
 
-	for _, c := range collections {
-		existing, _ := app.FindCollectionByNameOrId(c.name)
-		emptyRule := ""
-		if existing != nil {
-			existing.ListRule = &emptyRule
-			existing.ViewRule = &emptyRule
-			existing.CreateRule = &emptyRule
-			existing.UpdateRule = &emptyRule
-			existing.DeleteRule = &emptyRule
-			app.Save(existing)
-			continue
-		}
-		col := core.NewBaseCollection(c.name)
-		col.ListRule = &emptyRule
-		col.ViewRule = &emptyRule
-		col.CreateRule = &emptyRule
-		col.UpdateRule = &emptyRule
-		col.DeleteRule = &emptyRule
-		for _, f := range c.fields {
-			switch f["type"] {
-			case "text":
-				field := &core.TextField{Name: f["name"].(string)}
-				if req, ok := f["required"].(bool); ok {
-					field.Required = req
-				}
-				col.Fields.Add(field)
-			case "bool":
-				col.Fields.Add(&core.BoolField{Name: f["name"].(string)})
-			case "number":
-				col.Fields.Add(&core.NumberField{Name: f["name"].(string)})
-			case "date":
-				col.Fields.Add(&core.DateField{Name: f["name"].(string)})
-			case "json":
-				col.Fields.Add(&core.JSONField{Name: f["name"].(string)})
-			}
-		}
-		if err := app.Save(col); err != nil {
-			log.Printf("failed to create collection %s: %v", c.name, err)
+// ensureUsersSetup adds role and allowed_clients fields to the built-in users
+// auth collection if they don't exist yet.
+func ensureUsersSetup() {
+	users, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		log.Printf("users collection not found (will be created on first run): %v", err)
+		return
+	}
+	modified := false
+	if users.Fields.GetByName("role") == nil {
+		users.Fields.Add(&core.TextField{Name: "role"})
+		modified = true
+	}
+	if users.Fields.GetByName("allowed_clients") == nil {
+		users.Fields.Add(&core.JSONField{Name: "allowed_clients"})
+		modified = true
+	}
+	if modified {
+		if err := app.Save(users); err != nil {
+			log.Printf("failed to extend users collection: %v", err)
 		} else {
-			log.Printf("created collection: %s", c.name)
+			log.Println("extended users collection: added role + allowed_clients")
 		}
 	}
-	return nil
 }
 
-// upsertSubdomain updates the row for (domain, subdomain) if it exists,
-// otherwise inserts a new one. This prevents duplicates across repeated scans.
-func upsertSubdomain(scanID, domain, sub, statusCode, title, tech string) {
-	var row struct {
-		ID string `db:"id"`
-	}
-	app.DB().NewQuery(
-		"SELECT id FROM subdomains WHERE domain={:d} AND subdomain={:s} LIMIT 1",
-	).Bind(dbx.Params{"d": domain, "s": sub}).One(&row)
-	existingID := row.ID
+// ── Auth helpers ──────────────────────────────────────────────────────────────
 
-	var rec *core.Record
-	if existingID != "" {
-		rec, _ = app.FindRecordById("subdomains", existingID)
+func isAdmin(auth *core.Record) bool {
+	return auth != nil && auth.GetString("role") == "admin"
+}
+
+func hasClientAccess(auth *core.Record, clientID string) bool {
+	if isAdmin(auth) {
+		return true
 	}
-	if rec == nil {
-		rec = core.NewRecord(mustGetCollection("subdomains"))
-		rec.Set("domain", domain)
-		rec.Set("subdomain", sub)
+	raw := auth.Get("allowed_clients")
+	ids, ok := raw.([]any)
+	if !ok {
+		return false
 	}
-	rec.Set("scan_id", scanID)
-	if statusCode != "" {
-		rec.Set("status_code", statusCode)
+	for _, v := range ids {
+		if s, ok := v.(string); ok && s == clientID {
+			return true
+		}
 	}
-	if title != "" {
-		rec.Set("title", title)
+	return false
+}
+
+func authErr(e *core.RequestEvent, err error) error {
+	switch err {
+	case errUnauthorized:
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	case errForbidden:
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "access denied"})
+	default:
+		return e.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 	}
-	if tech != "" {
-		rec.Set("tech", tech)
+}
+
+// openClientDB verifies auth, client existence, and access, then opens the DB.
+func openClientDB(e *core.RequestEvent) (*sql.DB, string, error) {
+	if e.Auth == nil {
+		return nil, "", errUnauthorized
 	}
+	id := e.Request.PathValue("id")
+	if _, err := app.FindRecordById("clients", id); err != nil {
+		return nil, id, errNotFound
+	}
+	if !hasClientAccess(e.Auth, id) {
+		return nil, id, errForbidden
+	}
+	db, err := clientdb.Open(id)
+	return db, id, err
+}
+
+// ── Setup / Bootstrap ─────────────────────────────────────────────────────────
+
+func handleSetup(e *core.RequestEvent) error {
+	records, _ := app.FindRecordsByFilter("users", "", "", 1, 0)
+	return e.JSON(http.StatusOK, map[string]bool{"needs_setup": len(records) == 0})
+}
+
+func handleBootstrap(e *core.RequestEvent) error {
+	records, _ := app.FindRecordsByFilter("users", "", "", 1, 0)
+	if len(records) > 0 {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "setup already complete"})
+	}
+	var body struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Name     string `json:"name"`
+	}
+	if err := json.NewDecoder(e.Request.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "email and password required"})
+	}
+	col, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	rec := core.NewRecord(col)
+	rec.Set("email", body.Email)
+	rec.Set("password", body.Password)
+	rec.Set("passwordConfirm", body.Password)
+	rec.Set("name", body.Name)
+	rec.Set("role", "admin")
+	rec.Set("allowed_clients", []string{})
 	if err := app.Save(rec); err != nil {
-		log.Printf("upsertSubdomain(%s/%s): %v", domain, sub, err)
-	}
-}
-
-func handleSubfinder(e *core.RequestEvent) error {
-	var req ScanRequest
-	if err := json.NewDecoder(e.Request.Body).Decode(&req); err != nil {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+	return e.JSON(http.StatusOK, map[string]string{"status": "admin created"})
+}
 
-	scanRec := core.NewRecord(mustGetCollection("scans"))
-	scanRec.Set("target", req.Domain)
-	scanRec.Set("scan_type", "subfinder")
-	scanRec.Set("status", "running")
-	scanRec.Set("started_at", types.NowDateTime())
-	app.Save(scanRec)
+// ── Client management ─────────────────────────────────────────────────────────
+
+func handleListClients(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	records, err := app.FindRecordsByFilter("clients", "", "-id", 500, 0)
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	clients := make([]map[string]string, 0)
+	for _, r := range records {
+		if hasClientAccess(e.Auth, r.Id) {
+			clients = append(clients, map[string]string{"id": r.Id, "name": r.GetString("name")})
+		}
+	}
+	return e.JSON(http.StatusOK, clients)
+}
+
+func handleCreateClient(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(e.Request.Body).Decode(&body); err != nil || body.Name == "" {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "name is required"})
+	}
+	col, err := app.FindCollectionByNameOrId("clients")
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	rec := core.NewRecord(col)
+	rec.Set("name", body.Name)
+	if err := app.Save(rec); err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	db, err := clientdb.Open(rec.Id)
+	if err != nil {
+		app.Delete(rec)
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to create client db: " + err.Error()})
+	}
+	db.Close()
+	return e.JSON(http.StatusOK, map[string]string{"id": rec.Id, "name": body.Name})
+}
+
+func handleDeleteClient(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	id := e.Request.PathValue("id")
+	rec, err := app.FindRecordById("clients", id)
+	if err != nil {
+		return e.JSON(http.StatusNotFound, map[string]string{"error": "client not found"})
+	}
+	if err := app.Delete(rec); err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	clientdb.Delete(id)
+	return e.JSON(http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// ── Per-client data ───────────────────────────────────────────────────────────
+
+func handleListTargets(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	targets, err := clientdb.ListTargets(db)
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if targets == nil {
+		targets = []clientdb.Target{}
+	}
+	return e.JSON(http.StatusOK, targets)
+}
+
+func handleAddTarget(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	var body struct {
+		Domain string `json:"domain"`
+		Notes  string `json:"notes"`
+	}
+	if err := json.NewDecoder(e.Request.Body).Decode(&body); err != nil || body.Domain == "" {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "domain is required"})
+	}
+	t, err := clientdb.AddTarget(db, body.Domain, body.Notes)
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return e.JSON(http.StatusOK, t)
+}
+
+func handleDeleteTarget(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	if err := clientdb.DeleteTarget(db, e.Request.PathValue("targetId")); err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return e.JSON(http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func handleListScans(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	scans, err := clientdb.ListScans(db)
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if scans == nil {
+		scans = []clientdb.Scan{}
+	}
+	return e.JSON(http.StatusOK, scans)
+}
+
+func handleListFindings(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	findings, err := clientdb.ListFindings(db, e.Request.URL.Query().Get("scan_id"))
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if findings == nil {
+		findings = []clientdb.Finding{}
+	}
+	return e.JSON(http.StatusOK, findings)
+}
+
+func handleListSubdomains(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+	subs, err := clientdb.ListSubdomains(db, e.Request.URL.Query().Get("domain"))
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	if subs == nil {
+		subs = []clientdb.Subdomain{}
+	}
+	return e.JSON(http.StatusOK, subs)
+}
+
+// ── Per-client scans ──────────────────────────────────────────────────────────
+
+func handleSubfinder(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+
+	var req ScanRequest
+	if err := json.NewDecoder(e.Request.Body).Decode(&req); err != nil || req.Domain == "" {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "domain is required"})
+	}
+
+	scan, err := clientdb.InsertScan(db, req.Domain, "subfinder")
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
 
 	subdomains := []string{}
-	subOutput := make(chan string, 100)
+	subOut := make(chan string, 100)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for line := range subOutput {
+		for line := range subOut {
 			if line != "" {
 				subdomains = append(subdomains, line)
 			}
@@ -222,18 +434,16 @@ func handleSubfinder(e *core.RequestEvent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	if err := scanner.RunSubfinder(ctx, req.Domain, subOutput); err != nil {
+	if err := scanner.RunSubfinder(ctx, req.Domain, subOut); err != nil {
 		log.Printf("subfinder error for %s: %v", req.Domain, err)
 	}
-	close(subOutput)
+	close(subOut)
 	wg.Wait()
 
-	// Upsert each subdomain — inserts on first scan, updates on subsequent ones.
 	for _, sub := range subdomains {
-		upsertSubdomain(scanRec.Id, req.Domain, sub, "", "", "")
+		clientdb.UpsertSubdomain(db, scan.ID, req.Domain, sub, "", "", "")
 	}
 
-	// Enrich with httpx data (status code, title, tech).
 	httpxOut := make(chan scanner.HttpxResult, 100)
 	wg.Add(1)
 	go func() {
@@ -242,7 +452,7 @@ func handleSubfinder(e *core.RequestEvent) error {
 			if r.Input == "" {
 				continue
 			}
-			upsertSubdomain(scanRec.Id, req.Domain, r.Input,
+			clientdb.UpsertSubdomain(db, scan.ID, req.Domain, r.Input,
 				fmt.Sprintf("%d", r.StatusCode), r.Title, strings.Join(r.Tech, ", "))
 		}
 	}()
@@ -252,19 +462,21 @@ func handleSubfinder(e *core.RequestEvent) error {
 	close(httpxOut)
 	wg.Wait()
 
-	scanRec.Set("status", "done")
-	scanRec.Set("finished_at", types.NowDateTime())
-	scanRec.Set("finding_count", len(subdomains))
-	app.Save(scanRec)
-
+	clientdb.FinishScan(db, scan.ID, len(subdomains))
 	return e.JSON(http.StatusOK, map[string]any{
-		"scan_id": scanRec.Id,
+		"scan_id": scan.ID,
 		"count":   len(subdomains),
 		"results": subdomains,
 	})
 }
 
 func handleNuclei(e *core.RequestEvent) error {
+	db, _, err := openClientDB(e)
+	if err != nil {
+		return authErr(e, err)
+	}
+	defer db.Close()
+
 	var req ScanRequest
 	if err := json.NewDecoder(e.Request.Body).Decode(&req); err != nil {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -273,12 +485,10 @@ func handleNuclei(e *core.RequestEvent) error {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": "no targets provided"})
 	}
 
-	scanRec := core.NewRecord(mustGetCollection("scans"))
-	scanRec.Set("target", req.Targets[0])
-	scanRec.Set("scan_type", "nuclei")
-	scanRec.Set("status", "running")
-	scanRec.Set("started_at", types.NowDateTime())
-	app.Save(scanRec)
+	scan, err := clientdb.InsertScan(db, req.Targets[0], "nuclei")
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
 
 	output := make(chan string, 100)
 	findings := []map[string]any{}
@@ -287,10 +497,10 @@ func handleNuclei(e *core.RequestEvent) error {
 	go func() {
 		defer wg.Done()
 		for line := range output {
-			var finding map[string]any
-			if err := json.Unmarshal([]byte(line), &finding); err == nil {
-				findings = append(findings, finding)
-				saveFinding(scanRec.Id, req.Targets[0], finding)
+			var f map[string]any
+			if err := json.Unmarshal([]byte(line), &f); err == nil {
+				findings = append(findings, f)
+				clientdb.SaveFinding(db, scan.ID, req.Targets[0], f)
 			}
 		}
 	}()
@@ -298,35 +508,34 @@ func handleNuclei(e *core.RequestEvent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
-	opts := scanner.NucleiOptions{
-		Targets:   req.Targets,
-		Templates: req.Templates,
-		Severity:  req.Severity,
-	}
-
+	opts := scanner.NucleiOptions{Targets: req.Targets, Templates: req.Templates, Severity: req.Severity}
 	if err := scanner.RunNuclei(ctx, opts, output); err != nil {
 		log.Printf("nuclei error: %v", err)
 	}
 	close(output)
 	wg.Wait()
 
-	scanRec.Set("status", "done")
-	scanRec.Set("finished_at", types.NowDateTime())
-	scanRec.Set("finding_count", len(findings))
-	app.Save(scanRec)
-
+	clientdb.FinishScan(db, scan.ID, len(findings))
 	return e.JSON(http.StatusOK, map[string]any{
-		"scan_id":  scanRec.Id,
+		"scan_id":  scan.ID,
 		"count":    len(findings),
 		"findings": findings,
 	})
 }
 
 func handleFullScan(e *core.RequestEvent) error {
-	var req ScanRequest
-	if err := json.NewDecoder(e.Request.Body).Decode(&req); err != nil {
-		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 	}
+	id := e.Request.PathValue("id")
+	if _, err := app.FindRecordById("clients", id); err != nil {
+		return e.JSON(http.StatusNotFound, map[string]string{"error": "client not found"})
+	}
+	if !hasClientAccess(e.Auth, id) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "access denied"})
+	}
+	var req ScanRequest
+	json.NewDecoder(e.Request.Body).Decode(&req)
 	if req.Domain == "" {
 		return e.JSON(http.StatusBadRequest, map[string]string{"error": "domain is required"})
 	}
@@ -334,39 +543,47 @@ func handleFullScan(e *core.RequestEvent) error {
 	if len(severity) == 0 {
 		severity = []string{"critical", "high", "medium", "low", "info"}
 	}
-	go runFullScanForDomain(req.Domain, severity)
+	go runFullScanForClient(id, req.Domain, severity)
 	return e.JSON(http.StatusOK, map[string]string{"status": "scan started", "domain": req.Domain})
 }
 
 func handleScanAllTargets(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	id := e.Request.PathValue("id")
+	if _, err := app.FindRecordById("clients", id); err != nil {
+		return e.JSON(http.StatusNotFound, map[string]string{"error": "client not found"})
+	}
+	if !hasClientAccess(e.Auth, id) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "access denied"})
+	}
 	var req ScanRequest
-	// Severity can be overridden via the request body; fall back to all severities.
 	json.NewDecoder(e.Request.Body).Decode(&req)
 	if len(req.Severity) == 0 {
 		req.Severity = []string{"critical", "high", "medium", "low", "info"}
 	}
-
-	targets, err := app.FindRecordsByFilter("targets", "active = true", "+created", 500, 0)
+	db, err := clientdb.Open(id)
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	targets, err := clientdb.ListActiveTargets(db)
+	db.Close()
 	if err != nil || len(targets) == 0 {
 		return e.JSON(http.StatusOK, map[string]string{"status": "no active targets found"})
 	}
-
 	domains := make([]string, 0, len(targets))
 	for _, t := range targets {
-		if d := t.GetString("domain"); d != "" {
-			domains = append(domains, d)
-		}
+		domains = append(domains, t.Domain)
 	}
-
 	go func() {
-		log.Printf("[all-targets] starting full scan on %d domains sequentially", len(domains))
+		log.Printf("[all-targets:%s] scanning %d domains", id, len(domains))
 		for i, domain := range domains {
-			log.Printf("[all-targets] scanning %d/%d: %s", i+1, len(domains), domain)
-			runFullScanForDomain(domain, req.Severity)
+			log.Printf("[all-targets:%s] %d/%d: %s", id, i+1, len(domains), domain)
+			runFullScanForClient(id, domain, req.Severity)
 		}
-		log.Printf("[all-targets] all %d domains complete", len(domains))
+		log.Printf("[all-targets:%s] complete", id)
 	}()
-
 	return e.JSON(http.StatusOK, map[string]any{
 		"status":  "scanning all targets",
 		"count":   len(domains),
@@ -374,37 +591,40 @@ func handleScanAllTargets(e *core.RequestEvent) error {
 	})
 }
 
-// runFullScanForDomain is the shared logic for a single full scan run.
-// It is identical to handleFullScan's goroutine but callable directly.
-func runFullScanForDomain(domain string, severity []string) {
+func runFullScanForClient(clientID, domain string, severity []string) {
+	db, err := clientdb.Open(clientID)
+	if err != nil {
+		log.Printf("[full:%s] failed to open db: %v", domain, err)
+		return
+	}
+	defer db.Close()
+
+	scan, err := clientdb.InsertScan(db, domain, "full")
+	if err != nil {
+		log.Printf("[full:%s] failed to insert scan: %v", domain, err)
+		return
+	}
+
 	ctx := context.Background()
-
-	scanRec := core.NewRecord(mustGetCollection("scans"))
-	scanRec.Set("target", domain)
-	scanRec.Set("scan_type", "full")
-	scanRec.Set("status", "running")
-	scanRec.Set("started_at", types.NowDateTime())
-	app.Save(scanRec)
-
 	var wg sync.WaitGroup
 
-	subOutput := make(chan string, 100)
+	subOut := make(chan string, 100)
 	subdomains := []string{}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for line := range subOutput {
+		for line := range subOut {
 			if line != "" {
 				subdomains = append(subdomains, line)
 			}
 		}
 	}()
-	if err := scanner.RunSubfinder(ctx, domain, subOutput); err != nil {
+	if err := scanner.RunSubfinder(ctx, domain, subOut); err != nil {
 		log.Printf("[full:%s] subfinder error: %v", domain, err)
 	}
-	close(subOutput)
+	close(subOut)
 	wg.Wait()
-	log.Printf("[full:%s] subfinder found %d subdomains", domain, len(subdomains))
+	log.Printf("[full:%s] subfinder: %d subdomains", domain, len(subdomains))
 
 	probeTargets := subdomains
 	if len(probeTargets) == 0 {
@@ -425,7 +645,7 @@ func runFullScanForDomain(domain string, severity []string) {
 			if sub == "" {
 				sub = r.URL
 			}
-			upsertSubdomain(scanRec.Id, domain, sub,
+			clientdb.UpsertSubdomain(db, scan.ID, domain, sub,
 				fmt.Sprintf("%d", r.StatusCode), r.Title, strings.Join(r.Tech, ", "))
 		}
 	}()
@@ -434,7 +654,7 @@ func runFullScanForDomain(domain string, severity []string) {
 	}
 	close(httpxOut)
 	wg.Wait()
-	log.Printf("[full:%s] httpx found %d live hosts", domain, len(liveHosts))
+	log.Printf("[full:%s] httpx: %d live hosts", domain, len(liveHosts))
 
 	if len(liveHosts) == 0 {
 		liveHosts = []string{domain}
@@ -449,9 +669,9 @@ func runFullScanForDomain(domain string, severity []string) {
 	go func() {
 		defer wg.Done()
 		for line := range nucleiOut {
-			var finding map[string]any
-			if err := json.Unmarshal([]byte(line), &finding); err == nil {
-				saveFinding(scanRec.Id, domain, finding)
+			var f map[string]any
+			if err := json.Unmarshal([]byte(line), &f); err == nil {
+				clientdb.SaveFinding(db, scan.ID, domain, f)
 				count++
 			}
 		}
@@ -462,39 +682,136 @@ func runFullScanForDomain(domain string, severity []string) {
 	}
 	close(nucleiOut)
 	wg.Wait()
-	log.Printf("[full:%s] nuclei found %d findings", domain, count)
+	log.Printf("[full:%s] nuclei: %d findings", domain, count)
 
-	scanRec.Set("status", "done")
-	scanRec.Set("finished_at", types.NowDateTime())
-	scanRec.Set("finding_count", count)
-	app.Save(scanRec)
+	clientdb.FinishScan(db, scan.ID, count)
 }
 
-func saveFinding(scanID, target string, finding map[string]any) {
-	col := mustGetCollection("findings")
-	rec := core.NewRecord(col)
-	rec.Set("scan_id", scanID)
-	rec.Set("target", target)
-	if v, ok := finding["template-id"]; ok {
-		rec.Set("template_id", v)
-	}
-	if v, ok := finding["info"]; ok {
-		if info, ok := v.(map[string]any); ok {
-			rec.Set("name", info["name"])
-			rec.Set("severity", info["severity"])
-		}
-	}
-	if v, ok := finding["matched-at"]; ok {
-		rec.Set("matched_at", v)
-	}
-	rec.Set("raw", finding)
-	app.Save(rec)
-}
+// ── User management (admin only) ──────────────────────────────────────────────
 
-func mustGetCollection(name string) *core.Collection {
-	col, err := app.FindCollectionByNameOrId(name)
+func handleListUsers(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	records, err := app.FindRecordsByFilter("users", "", "-id", 100, 0)
 	if err != nil {
-		log.Fatalf("collection %s not found: %v", name, err)
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 	}
-	return col
+	users := make([]map[string]any, 0, len(records))
+	for _, r := range records {
+		users = append(users, map[string]any{
+			"id":              r.Id,
+			"email":           r.GetString("email"),
+			"name":            r.GetString("name"),
+			"role":            r.GetString("role"),
+			"allowed_clients": r.Get("allowed_clients"),
+		})
+	}
+	return e.JSON(http.StatusOK, users)
+}
+
+func handleCreateUser(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	var body struct {
+		Email          string   `json:"email"`
+		Password       string   `json:"password"`
+		Name           string   `json:"name"`
+		Role           string   `json:"role"`
+		AllowedClients []string `json:"allowed_clients"`
+	}
+	if err := json.NewDecoder(e.Request.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "email and password required"})
+	}
+	if body.Role == "" {
+		body.Role = "analyst"
+	}
+	if body.AllowedClients == nil {
+		body.AllowedClients = []string{}
+	}
+	col, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	rec := core.NewRecord(col)
+	rec.Set("email", body.Email)
+	rec.Set("password", body.Password)
+	rec.Set("passwordConfirm", body.Password)
+	rec.Set("name", body.Name)
+	rec.Set("role", body.Role)
+	rec.Set("allowed_clients", body.AllowedClients)
+	if err := app.Save(rec); err != nil {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"id":              rec.Id,
+		"email":           body.Email,
+		"name":            body.Name,
+		"role":            body.Role,
+		"allowed_clients": body.AllowedClients,
+	})
+}
+
+func handleUpdateUser(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	rec, err := app.FindRecordById("users", e.Request.PathValue("userId"))
+	if err != nil {
+		return e.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
+	}
+	var body struct {
+		Role           *string  `json:"role"`
+		AllowedClients []string `json:"allowed_clients"`
+	}
+	if err := json.NewDecoder(e.Request.Body).Decode(&body); err != nil {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	if body.Role != nil {
+		rec.Set("role", *body.Role)
+	}
+	if body.AllowedClients != nil {
+		rec.Set("allowed_clients", body.AllowedClients)
+	}
+	if err := app.Save(rec); err != nil {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	return e.JSON(http.StatusOK, map[string]any{
+		"id":              rec.Id,
+		"email":           rec.GetString("email"),
+		"name":            rec.GetString("name"),
+		"role":            rec.GetString("role"),
+		"allowed_clients": rec.Get("allowed_clients"),
+	})
+}
+
+func handleDeleteUser(e *core.RequestEvent) error {
+	if e.Auth == nil {
+		return e.JSON(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+	}
+	if !isAdmin(e.Auth) {
+		return e.JSON(http.StatusForbidden, map[string]string{"error": "admin role required"})
+	}
+	userID := e.Request.PathValue("userId")
+	if userID == e.Auth.Id {
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "cannot delete your own account"})
+	}
+	rec, err := app.FindRecordById("users", userID)
+	if err != nil {
+		return e.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
+	}
+	if err := app.Delete(rec); err != nil {
+		return e.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+	return e.JSON(http.StatusOK, map[string]string{"status": "deleted"})
 }
